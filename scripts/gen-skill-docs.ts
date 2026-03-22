@@ -19,15 +19,16 @@ const DRY_RUN = process.argv.includes('--dry-run');
 
 // ─── Template Context ───────────────────────────────────────
 
-type Host = 'claude' | 'codex';
+type Host = 'claude' | 'codex' | 'copilot';
 
 const HOST_ARG = process.argv.find(a => a.startsWith('--host'));
 const HOST: Host = (() => {
   if (!HOST_ARG) return 'claude';
   const val = HOST_ARG.includes('=') ? HOST_ARG.split('=')[1] : process.argv[process.argv.indexOf(HOST_ARG) + 1];
   if (val === 'codex' || val === 'agents') return 'codex';
+  if (val === 'copilot') return 'copilot';
   if (val === 'claude') return 'claude';
-  throw new Error(`Unknown host: ${val}. Use claude, codex, or agents.`);
+  throw new Error(`Unknown host: ${val}. Use claude, codex, copilot, or agents.`);
 })();
 
 interface HostPaths {
@@ -35,6 +36,7 @@ interface HostPaths {
   localSkillRoot: string;
   binDir: string;
   browseDir: string;
+  projectInstructions: string;
 }
 
 const HOST_PATHS: Record<Host, HostPaths> = {
@@ -43,12 +45,21 @@ const HOST_PATHS: Record<Host, HostPaths> = {
     localSkillRoot: '.claude/skills/gstack',
     binDir: '~/.claude/skills/gstack/bin',
     browseDir: '~/.claude/skills/gstack/browse/dist',
+    projectInstructions: 'CLAUDE.md',
   },
   codex: {
     skillRoot: '~/.codex/skills/gstack',
     localSkillRoot: '.agents/skills/gstack',
     binDir: '~/.codex/skills/gstack/bin',
     browseDir: '~/.codex/skills/gstack/browse/dist',
+    projectInstructions: 'AGENTS.md',
+  },
+  copilot: {
+    skillRoot: '~/.copilot/skills/gstack',
+    localSkillRoot: '.github/skills/gstack',
+    binDir: '~/.copilot/skills/gstack/bin',
+    browseDir: '~/.copilot/skills/gstack/browse/dist',
+    projectInstructions: 'AGENTS.md',
   },
 };
 
@@ -1704,9 +1715,9 @@ const RESOLVERS: Record<string, (ctx: TemplateContext) => string> = {
   DEPLOY_BOOTSTRAP: generateDeployBootstrap,
 };
 
-// ─── Codex Helpers ───────────────────────────────────────────
+// ─── Non-Claude Host Helpers ─────────────────────────────────
 
-function codexSkillName(skillDir: string): string {
+function alternateSkillName(skillDir: string): string {
   if (skillDir === '.' || skillDir === '') return 'gstack';
   // Don't double-prefix: gstack-upgrade → gstack-upgrade (not gstack-gstack-upgrade)
   if (skillDir.startsWith('gstack-')) return skillDir;
@@ -1714,7 +1725,7 @@ function codexSkillName(skillDir: string): string {
 }
 
 /**
- * Transform frontmatter for Codex: keep only name + description.
+ * Transform frontmatter for non-Claude hosts: keep only name + description.
  * Strips allowed-tools, hooks, version, and all other fields.
  * Handles multiline block scalar descriptions (YAML | syntax).
  */
@@ -1805,7 +1816,61 @@ function extractHookSafetyProse(tmplContent: string): string | null {
 
 const GENERATED_HEADER = `<!-- AUTO-GENERATED from {{SOURCE}} — do not edit directly -->\n<!-- Regenerate: bun run gen:skill-docs -->\n`;
 
-function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath: string; content: string } {
+/**
+ * Extract hooks from Claude YAML frontmatter and generate Copilot CLI
+ * hooks JSON format (.github/hooks/*.json).
+ * Returns the JSON content string, or null if no hooks found.
+ */
+function generateCopilotHooksJson(tmplContent: string, skillName: string, ctx: TemplateContext): string | null {
+  if (!tmplContent.match(/^hooks:/m)) return null;
+
+  // Parse hook matchers and their commands from the YAML frontmatter
+  const hooks: { matcher: string; command: string }[] = [];
+  const lines = tmplContent.split('\n');
+  let currentMatcher = '';
+
+  for (const line of lines) {
+    const matcherMatch = line.match(/matcher:\s*"(\w+)"/);
+    if (matcherMatch) {
+      currentMatcher = matcherMatch[1];
+      continue;
+    }
+    const commandMatch = line.match(/command:\s*"(.+)"/);
+    if (commandMatch && currentMatcher) {
+      hooks.push({ matcher: currentMatcher, command: commandMatch[1] });
+      currentMatcher = '';
+    }
+  }
+
+  if (hooks.length === 0) return null;
+
+  // Map Claude tool matchers to Copilot CLI hook config
+  // Claude: PreToolUse with matcher "Bash"/"Edit"/"Write"
+  // Copilot CLI: preToolUse with bash commands
+  const preToolUseHooks = hooks.map(h => {
+    // Resolve ${CLAUDE_SKILL_DIR} to the copilot skill path
+    let bash = h.command
+      .replace(/\$\{CLAUDE_SKILL_DIR\}/g, ctx.paths.skillRoot + '/' + skillName)
+      .replace(/bash\s+/, '');
+
+    return {
+      type: 'command' as const,
+      bash: `bash ${bash}`,
+      timeoutSec: 15,
+    };
+  });
+
+  const hooksConfig = {
+    version: 1,
+    hooks: {
+      preToolUse: preToolUseHooks,
+    },
+  };
+
+  return JSON.stringify(hooksConfig, null, 2);
+}
+
+function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath: string; content: string; hooksJson?: string; hooksSkillName?: string } {
   const tmplContent = fs.readFileSync(tmplPath, 'utf-8');
   const relTmplPath = path.relative(ROOT, tmplPath);
   let outputPath = tmplPath.replace(/\.tmpl$/, '');
@@ -1813,10 +1878,18 @@ function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath:
   // Determine skill directory relative to ROOT
   const skillDir = path.relative(ROOT, path.dirname(tmplPath));
 
-  // For codex host, route output to .agents/skills/{codexSkillName}/SKILL.md
+  // For codex host, route output to .agents/skills/{alternateSkillName}/SKILL.md
   if (host === 'codex') {
-    const codexName = codexSkillName(skillDir === '.' ? '' : skillDir);
+    const codexName = alternateSkillName(skillDir === '.' ? '' : skillDir);
     const outputDir = path.join(ROOT, '.agents', 'skills', codexName);
+    fs.mkdirSync(outputDir, { recursive: true });
+    outputPath = path.join(outputDir, 'SKILL.md');
+  }
+
+  // For copilot host, route output to .github/skills/{alternateSkillName}/SKILL.md
+  if (host === 'copilot') {
+    const copilotName = alternateSkillName(skillDir === '.' ? '' : skillDir);
+    const outputDir = path.join(ROOT, '.github', 'skills', copilotName);
     fs.mkdirSync(outputDir, { recursive: true });
     outputPath = path.join(outputDir, 'SKILL.md');
   }
@@ -1846,10 +1919,21 @@ function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath:
     throw new Error(`Unresolved placeholders in ${relTmplPath}: ${remaining.join(', ')}`);
   }
 
-  // For codex host: transform frontmatter and replace Claude-specific paths
-  if (host === 'codex') {
+  // For codex/copilot hosts: transform frontmatter and replace Claude-specific paths
+  let hooksJson: string | undefined;
+  let hooksSkillName: string | undefined;
+  if (host === 'codex' || host === 'copilot') {
     // Extract hook safety prose BEFORE transforming frontmatter (which strips hooks)
     const safetyProse = extractHookSafetyProse(tmplContent);
+
+    // For copilot: generate hooks JSON before stripping frontmatter
+    if (host === 'copilot') {
+      const json = generateCopilotHooksJson(tmplContent, skillName, ctx);
+      if (json) {
+        hooksJson = json;
+        hooksSkillName = alternateSkillName(skillDir === '.' ? '' : skillDir);
+      }
+    }
 
     // Transform frontmatter: keep only name + description
     content = transformFrontmatter(content, host);
@@ -1863,8 +1947,20 @@ function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath:
     // Replace remaining hardcoded Claude paths with host-appropriate paths
     content = content.replace(/~\/\.claude\/skills\/gstack/g, ctx.paths.skillRoot);
     content = content.replace(/\.claude\/skills\/gstack/g, ctx.paths.localSkillRoot);
-    content = content.replace(/\.claude\/skills\/review/g, '.agents/skills/gstack/review');
-    content = content.replace(/\.claude\/skills/g, '.agents/skills');
+    if (host === 'codex') {
+      content = content.replace(/\.claude\/skills\/review/g, '.agents/skills/gstack/review');
+      content = content.replace(/\.claude\/skills/g, '.agents/skills');
+    } else {
+      content = content.replace(/\.claude\/skills\/review/g, '.github/skills/gstack/review');
+      content = content.replace(/\.claude\/skills/g, '.github/skills');
+    }
+
+    // Replace CLAUDE.md references with host-appropriate project instructions file
+    content = content.replace(/CLAUDE\.md/g, ctx.paths.projectInstructions);
+
+    // Replace CLAUDE_SKILL_DIR / CLAUDE_PLUGIN_DATA env vars
+    content = content.replace(/\$\{CLAUDE_SKILL_DIR\}/g, ctx.paths.skillRoot + '/' + skillName);
+    content = content.replace(/\$\{CLAUDE_PLUGIN_DATA:-\$HOME\/\.gstack\}/g, '$HOME/.gstack');
   }
 
   // Prepend generated header (after frontmatter)
@@ -1877,7 +1973,7 @@ function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath:
     content = header + content;
   }
 
-  return { outputPath, content };
+  return { outputPath, content, hooksJson, hooksSkillName };
 }
 
 // ─── Main ───────────────────────────────────────────────────
@@ -1898,13 +1994,13 @@ function findTemplates(): string[] {
 let hasChanges = false;
 
 for (const tmplPath of findTemplates()) {
-  // Skip /codex skill for codex host (self-referential — it's a Claude wrapper around codex exec)
-  if (HOST === 'codex') {
+  // Skip /codex skill for non-Claude hosts (self-referential — it's a Claude wrapper around codex exec)
+  if (HOST === 'codex' || HOST === 'copilot') {
     const dir = path.basename(path.dirname(tmplPath));
     if (dir === 'codex') continue;
   }
 
-  const { outputPath, content } = processTemplate(tmplPath, HOST);
+  const { outputPath, content, hooksJson, hooksSkillName } = processTemplate(tmplPath, HOST);
   const relOutput = path.relative(ROOT, outputPath);
 
   if (DRY_RUN) {
@@ -1918,6 +2014,15 @@ for (const tmplPath of findTemplates()) {
   } else {
     fs.writeFileSync(outputPath, content);
     console.log(`GENERATED: ${relOutput}`);
+
+    // For copilot host: write hooks JSON files to .github/hooks/
+    if (hooksJson && hooksSkillName) {
+      const hooksDir = path.join(ROOT, '.github', 'hooks');
+      fs.mkdirSync(hooksDir, { recursive: true });
+      const hooksPath = path.join(hooksDir, `${hooksSkillName}.json`);
+      fs.writeFileSync(hooksPath, hooksJson + '\n');
+      console.log(`GENERATED: ${path.relative(ROOT, hooksPath)}`);
+    }
   }
 }
 

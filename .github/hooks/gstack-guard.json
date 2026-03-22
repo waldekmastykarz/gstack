@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "bash ~/.copilot/skills/gstack/guard/../careful/bin/check-careful.sh",
+        "timeoutSec": 15
+      },
+      {
+        "type": "command",
+        "bash": "bash ~/.copilot/skills/gstack/guard/../freeze/bin/check-freeze.sh",
+        "timeoutSec": 15
+      },
+      {
+        "type": "command",
+        "bash": "bash ~/.copilot/skills/gstack/guard/../freeze/bin/check-freeze.sh",
+        "timeoutSec": 15
+      }
+    ]
+  }
+}

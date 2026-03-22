@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "bash ~/.copilot/skills/gstack/investigate/../freeze/bin/check-freeze.sh",
+        "timeoutSec": 15
+      },
+      {
+        "type": "command",
+        "bash": "bash ~/.copilot/skills/gstack/investigate/../freeze/bin/check-freeze.sh",
+        "timeoutSec": 15
+      }
+    ]
+  }
+}
