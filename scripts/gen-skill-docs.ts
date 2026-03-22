@@ -1775,6 +1775,20 @@ function transformFrontmatter(content: string, host: Host): string {
     description = descLines.join('\n').trim();
   }
 
+  // Copilot CLI enforces a 1024-char limit on skill descriptions.
+  // Truncate at the last complete line that fits.
+  const DESC_LIMIT = 1024;
+  if (description.length > DESC_LIMIT) {
+    const lines = description.split('\n');
+    let truncated = '';
+    for (const line of lines) {
+      const candidate = truncated ? `${truncated}\n${line}` : line;
+      if (candidate.length > DESC_LIMIT) break;
+      truncated = candidate;
+    }
+    description = truncated;
+  }
+
   // Re-emit Codex frontmatter (name + description only)
   const indentedDesc = description.split('\n').map(l => `  ${l}`).join('\n');
   const codexFm = `---\nname: ${name}\ndescription: |\n${indentedDesc}\n---`;
